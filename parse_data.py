@@ -1,132 +1,122 @@
-import pandas as pd
+import argparse
 import re
 
+import pandas as pd
 
-def parse_cc(cc):
-    if isinstance(cc, str):
-        cc = cc.lower()
-        if "nan" in cc or cc == "-":
-            return None
-        parts = re.findall(r"(\d+\.?\d*)\s*(?:cc|kwh)?", cc)
-        if parts:
-            values = [float(part) for part in parts]
-            if values:
-                return sum(values) / len(values)
+
+RAW_CSV = "The Ultimate Cars Dataset 2024.csv"
+PARSED_CSV = "parsed_cars_data.csv"
+RAW_ENCODING = "ISO-8859-1"
+CAPACITY = "CC/Battery Capacity"
+DISPLACEMENT = "Engine Displacement (cc)"
+BATTERY = "Battery Capacity (kWh)"
+PRICE = "Cars Prices"
+NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+DASH = r"[-–—\x96\x97]"
+MISSING = {"", "-", "n/a", "na", "nan", "unknown"}
+
+
+def _quantity(text, unit="", *, prefix=False):
+    if not isinstance(text, str):
         return None
-    return cc
 
-
-def parse_horsepower(hp):
-    if isinstance(hp, str):
-        hp = hp.lower()
-        parts = re.findall(r"(\d+)\s*(?:hp|cc)?", hp)
-        if parts:
-            values = [int(part) for part in parts]
-            if values:
-                return sum(values) / len(values)
+    number = f"({NUMBER})"
+    if prefix:
+        pattern = rf"{unit}\s*{number}(?:\s*{DASH}\s*(?:{unit}\s*)?{number})?"
+    elif unit:
+        pattern = rf"{number}(?:(?:\s*{unit})?\s*{DASH}\s*{number})?\s*{unit}"
+    else:
+        pattern = rf"{number}(?:\s*{DASH}\s*{number})?"
+    match = re.fullmatch(pattern, text.strip(), flags=re.IGNORECASE)
+    if match is None:
         return None
-    return hp
+    first, last = match.groups()
+    value = float(first.replace(",", ""))
+    return value if last is None else (value + float(last.replace(",", ""))) / 2
 
 
-def parse_seats(seats):
-    if pd.isna(seats):
-        return None
-    if isinstance(seats, str):
-        seats = seats.replace("+", "")
-        match = re.search(r"(\d+)", seats)
-        if match:
-            return int(match.group(1))
-        return None
-    return seats
+def parse_capacity(text):
+    if not isinstance(text, str):
+        return None, None
+    cc_unit = r"cc"
+    kwh_unit = r"kwh(?:\s+battery)?"
+    parts = re.split(r"[/+]", text)
+    if len(parts) == 1:
+        return _quantity(text, cc_unit), _quantity(text, kwh_unit)
+    if len(parts) == 2:
+        for engine, battery in (parts, parts[::-1]):
+            cc, kwh = _quantity(engine, cc_unit), _quantity(battery, kwh_unit)
+            if cc is not None and kwh is not None:
+                return cc, kwh
+    return None, None
 
 
-def parse_speed(speed):
-    if isinstance(speed, str):
-        speed = speed.lower()
-        match = re.search(r"(\d+)", speed)
-        if match:
-            return int(match.group(1))
-        return None
-    return speed
+def parse_cc(text):
+    return parse_capacity(text)[0]
 
 
-def parse_performance(perf):
-    if pd.isna(perf):
-        return None
-    if isinstance(perf, str):
-        perf = perf.lower()
-        parts = re.findall(r"(\d+\.?\d*)", perf)
-        if parts:
-            values = [float(part) for part in parts]
-            if values:
-                return sum(values) / len(values)
-        return None
-    return perf
+def parse_horsepower(text):
+    return _quantity(text, r"hp")
 
 
-def parse_price(price):
-    if pd.isna(price):
-        return None
-    if isinstance(price, str):
-        price = price.lower()
-        if "n/a" in price:
-            return None
-        parts = re.findall(r"(\d+\.?\d*)", price)
-        if parts:
-            values = [float(part) for part in parts]
-            if values:
-                return sum(values) / len(values)
-        return None
-    return price
+def parse_seats(text):
+    return _quantity(text)
 
 
-def parse_torque(torque):
-    if pd.isna(torque):
-        return None
-    if isinstance(torque, str):
-        torque = torque.lower()
-        parts = re.findall(r"(\d+)\s*nm", torque)
-        if parts:
-            values = [int(part) for part in parts]
-            if values:
-                return sum(values) / len(values)
-        return None
-    return torque
+def parse_speed(text):
+    return _quantity(text, r"km/h")
+
+
+def parse_performance(text):
+    return _quantity(text, r"sec")
+
+
+def parse_price(text):
+    value = _quantity(text, r"\$", prefix=True)
+    return _quantity(text, r"usd") if value is None else value
+
+
+def parse_torque(text):
+    return _quantity(text, r"nm")
 
 
 def extract_turbo(engine):
-    if pd.isna(engine):
+    if not isinstance(engine, str) or engine.strip().casefold() in MISSING:
         return None
-    engine = engine.lower()
-    if "turbo" in engine:
-        return "Yes"
-    else:
-        return "No"
+    return "Yes" if "turbo" in engine.casefold() else "No"
 
 
-# Load the dataset
+def parse_data(filepath):
+    data = pd.read_csv(filepath, encoding=RAW_ENCODING, dtype=str, keep_default_na=False)
+    capacity_index = data.columns.get_loc(CAPACITY)
+    capacity = data.pop(CAPACITY)
+    displacement, battery = zip(*capacity.map(parse_capacity)) if len(data) else ((), ())
+    data.insert(capacity_index, DISPLACEMENT, displacement)
+    data.insert(capacity_index + 1, BATTERY, battery)
+    for column, parser in {
+        "HorsePower": parse_horsepower,
+        "Total Speed": parse_speed,
+        "Performance(0 - 100 )KM/H": parse_performance,
+        PRICE: parse_price,
+        "Seats": parse_seats,
+        "Torque": parse_torque,
+    }.items():
+        data[column] = data[column].map(parser)
+    data["Engines"] = data["Engines"].mask(data["Engines"].str.strip().str.casefold().isin(MISSING))
+    data["Turbo"] = data["Engines"].map(extract_turbo)
+    return data
 
-df = pd.read_csv("The Ultimate Cars Dataset 2024.csv", encoding="ISO-8859-1")
-df["CC/Battery Capacity"] = df["CC/Battery Capacity"].apply(parse_cc)
-df["HorsePower"] = df["HorsePower"].apply(parse_horsepower)
-df["Total Speed"] = df["Total Speed"].apply(parse_speed)
-df["Performance(0 - 100 )KM/H"] = df["Performance(0 - 100 )KM/H"].apply(
-    parse_performance
-)
-df["Cars Prices"] = df["Cars Prices"].apply(parse_price)
-df["Torque"] = df["Torque"].apply(parse_torque)
-df["Seats"] = df["Seats"].apply(parse_seats)
-df["Turbo"] = df["Engines"].apply(extract_turbo)
 
-df.to_csv("parsed_cars_data.csv", index=False, na_rep="")
-print("Parsed data saved to parsed_cars_data.csv")
+def main():
+    parser = argparse.ArgumentParser(description="Parse unit-labelled car specifications.")
+    parser.add_argument("--input", default=RAW_CSV)
+    parser.add_argument("--output", default=PARSED_CSV)
+    args = parser.parse_args()
+    data = parse_data(args.input)
+    data.to_csv(args.output, index=False)
+    print(f"Parsed {len(data)} rows to {args.output}. Blank fields by column:")
+    print(data.replace(r"^\s*$", pd.NA, regex=True).isna().sum().to_string())
 
-# Assess the parser by comparing null values
-df_original = pd.read_csv("The Ultimate Cars Dataset 2024.csv", encoding="ISO-8859-1")
-null_counts_original = df_original.isnull().sum()
-null_counts_parsed = df.isnull().sum()
 
-print("\nNull value counts in original dataset:")
-print(null_counts_original)
-print("\nNull value counts in parsed dataset:")
-print(null_counts_parsed)
+if __name__ == "__main__":
+    main()

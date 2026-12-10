@@ -1,0 +1,6 @@
+/.venv/
+/__pycache__/
+**/__pycache__/
+.ipynb_checkpoints/
+/parsed_cars_data.csv
+/preprocessed_cars_data.csv
